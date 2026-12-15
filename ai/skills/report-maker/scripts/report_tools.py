@@ -18,14 +18,24 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+if TYPE_CHECKING:
+    from PIL import ImageFont
 
 
 def default_package_root() -> Path:
-    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    if package_path := os.environ.get("TYPST_PACKAGE_PATH"):
+        return Path(package_path) / "local"
+    if sys.platform == "darwin":
+        data_home = Path.home() / "Library/Application Support"
+    elif sys.platform == "win32":
+        data_home = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+    else:
+        data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     return data_home / "typst/packages/local"
 
 
@@ -214,6 +224,8 @@ def require_tool(name: str) -> str:
 
 
 def font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    from PIL import ImageFont
+
     for candidate in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
@@ -224,6 +236,8 @@ def font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 
 def contact_sheet(paths: list[Path], output: Path, columns: int, width: int, title: str) -> None:
+    from PIL import Image, ImageDraw, ImageOps
+
     if not paths:
         raise RuntimeError("No images found to place in contact sheet")
     label_font = font(15)
@@ -264,30 +278,39 @@ def prepare(args: argparse.Namespace) -> None:
 
     require_tool("pdftotext")
     text = subprocess.run(
-        ["pdftotext", "-layout", str(pdf), str(out / "extracted.txt")],
-        text=True,
+        ["pdftotext", "-layout", "-enc", "UTF-8", str(pdf), "-"],
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
     )
-    extracted_text = (out / "extracted.txt").read_text(encoding="utf-8", errors="replace")
-    text_available = text.returncode == 0 and bool(extracted_text.strip())
+    extracted_text = text.stdout if text.returncode == 0 else ""
+    (out / "extracted.txt").write_text(extracted_text, encoding="utf-8")
 
     require_tool("pdftoppm")
-    prefix = out / "page"
-    subprocess.run(
-        ["pdftoppm", "-png", "-scale-to", str(args.page_width), str(pdf), str(prefix)],
-        check=True,
-        capture_output=True,
-    )
-    pages = sorted(out.glob("page-*.png"), key=lambda p: int(re.search(r"-(\d+)\.png$", p.name).group(1)))
-    if pages:
+    with tempfile.TemporaryDirectory(prefix=".pages-", dir=out) as render_dir:
+        rendered = Path(render_dir)
+        subprocess.run(
+            ["pdftoppm", "-png", "-scale-to", str(args.page_width), str(pdf), str(rendered / "page")],
+            check=True,
+            capture_output=True,
+        )
+        pages = sorted(rendered.glob("page-*.png"), key=lambda p: int(p.stem.removeprefix("page-")))
+        if len(pages) != page_count:
+            raise RuntimeError(f"Rendered {len(pages)} of {page_count} pages")
         contact_sheet(pages, out / "pdf-contact.jpg", args.columns, args.page_width, f"{pdf.name} — {page_count} pages")
+        rendered_names = {page.name for page in pages}
+        for page in pages:
+            page.replace(out / page.name)
+        for old_page in out.glob("page-*.png"):
+            if re.fullmatch(r"page-\d+\.png", old_page.name) and old_page.name not in rendered_names:
+                old_page.unlink(missing_ok=True)
 
     assets_dir = args.assets.resolve() if args.assets else None
     if assets_dir and assets_dir.is_dir():
         images = sorted(p for p in assets_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
         if images:
             contact_sheet(images, out / "assets-contact.jpg", args.columns, args.asset_width, f"Assets — {len(images)} images")
-    print(f"Text extraction: {'available' if text_available else 'empty/unavailable (scanned or protected PDF)'}")
+    print(f"Text extraction: {'available' if extracted_text.strip() else 'empty/unavailable (scanned or protected PDF)'}")
     print(f"Rendered {len(pages)} of {page_count} PDF pages into {out}")
 
 
@@ -371,14 +394,14 @@ def main() -> int:
     verify.add_argument(
         "--doc-root",
         type=Path,
-        default=Path.home() / ".config/opencode/docs/report-maker",
+        default=Path(__file__).resolve().parents[1] / "references",
     )
     verify.set_defaults(func=preflight)
 
     args = parser.parse_args()
     try:
         args.func(args)
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (OSError, RuntimeError, ImportError, subprocess.CalledProcessError) as exc:
         print(f"report-tools: {exc}", file=sys.stderr)
         return 1
     return 0
